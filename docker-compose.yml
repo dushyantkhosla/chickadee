@@ -27,5 +27,5 @@ services:
       # ── Transcription (YouTube audio -> text via OpenRouter) ─────────
       - TRANSCRIPTION_MODEL=${TRANSCRIPTION_MODEL:-xiaomi/mimo-v2.5}
     volumes:
-      - ./vault:/app/vault
+      - /home/dusht/Documents/Chickadee:/app/vault
       - ./cookies.txt:/app/cookies.txt:ro  # YouTube cookies (export from browser)
