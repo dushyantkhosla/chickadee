@@ -54,9 +54,11 @@ def test_render_article_note():
     md = render(note)
     fm = _parse_frontmatter(md)
     assert fm["tags"] == ["machine-learning"]
-    assert any("Prior Work" in item for item in fm["builds_on"])
+    assert fm["builds_on"] == ["Prior Work"]
+    assert fm["see_also"] == ["Related"]
     assert fm["source_type"] == "article"
     assert "# Test Article" in md
+    assert "#machine-learning" in md
     assert "## Summary" in md
     assert "Testing is good" in md
     assert "## Key points" in md
@@ -68,6 +70,9 @@ def test_render_article_note():
     assert "**My take:** Nice" in md
     assert "**So what:** Important" in md
     assert "**Now what:** Do it" in md
+    assert "## Related notes" in md
+    assert "[[Prior Work]]" in md
+    assert "[[Related]]" in md
 
 
 def test_render_omits_empty_open_questions():
