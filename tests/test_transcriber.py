@@ -7,6 +7,7 @@ import pytest
 
 from src.exceptions import FetchError, ParseError
 from src.models import YouTubeMetadata
+from src.transcriber import _PLAYER_CLIENTS
 
 
 @pytest.fixture
@@ -20,6 +21,37 @@ def mock_yt_metadata():
         channel_follower_count=10000,
         categories=["Science & Technology"],
     )
+
+
+@pytest.fixture
+def make_ytdl():
+    """Build a mock YoutubeDL context whose extract_info writes an audio file.
+
+    Files are written into *dest* — the tempdir _download_audio glob-searches —
+    so the mock has to place them there rather than relative to the cwd.
+
+    With partial=True the file is written *before* exc is raised, modelling a
+    download that got part-way through and then failed. That leftover is what
+    the stale-file cleanup between client attempts exists to handle.
+    """
+    import yt_dlp as yt_dlp_mod
+
+    def build(dest, name="download.m4a", info=None, exc=None, partial=False):
+        def extract_info(*_args, **_kwargs):
+            target = Path(dest) / name
+            if partial:
+                target.write_bytes(b"fake audio")
+            if exc is not None:
+                raise exc
+            target.write_bytes(b"fake audio")
+            return info if info is not None else {"title": "T", "channel": "C"}
+
+        ydl = MagicMock()
+        ydl.extract_info.side_effect = extract_info
+        return MagicMock(__enter__=MagicMock(return_value=ydl))
+
+    build.DownloadError = yt_dlp_mod.utils.DownloadError
+    return build
 
 
 class TestDownloadAudio:
@@ -60,6 +92,67 @@ class TestDownloadAudio:
         from src.transcriber import download_audio
         with pytest.raises(FetchError, match="yt-dlp failed"):
             download_audio("https://www.youtube.com/watch?v=blocked")
+
+        # Every configured player client is tried before giving up.
+        assert mock_ydl_cls.call_count == len(_PLAYER_CLIENTS)
+
+    @patch("src.transcriber.yt_dlp.YoutubeDL")
+    def test_falls_back_to_next_player_client(self, mock_ydl_cls, make_ytdl, tmp_path):
+        """A 403 on the first client must be recovered by the second."""
+        info = {"title": "Test Video", "channel": "TestChannel"}
+        mock_ydl_cls.side_effect = [
+            make_ytdl(tmp_path, exc=make_ytdl.DownloadError(
+                "unable to download video data: HTTP Error 403: Forbidden")),
+            make_ytdl(tmp_path, info=info),
+        ]
+
+        with patch("src.transcriber.tempfile.mkdtemp", return_value=str(tmp_path)):
+            from src.transcriber import download_audio
+            path, metadata = download_audio("https://www.youtube.com/watch?v=abc123")
+
+        assert path.suffix == ".m4a"
+        assert metadata.title == "Test Video"
+        assert mock_ydl_cls.call_count == 2
+
+        # The retry must target a different player client than the one that failed.
+        # yt-dlp takes player_client as a list, so each attempt's value is [client].
+        used = [c.args[0]["extractor_args"]["youtube"]["player_client"]
+                for c in mock_ydl_cls.call_args_list]
+        assert used == [[client] for client in _PLAYER_CLIENTS[:2]]
+
+    @patch("src.transcriber.yt_dlp.YoutubeDL")
+    def test_partial_download_discarded_before_retry(self, mock_ydl_cls, make_ytdl, tmp_path):
+        """A truncated file from a failed attempt must not be picked up by a later one."""
+        mock_ydl_cls.side_effect = [
+            make_ytdl(tmp_path, name="download.webm", partial=True,
+                      exc=make_ytdl.DownloadError("HTTP Error 403: Forbidden")),
+            make_ytdl(tmp_path, name="download.m4a"),
+        ]
+
+        with patch("src.transcriber.tempfile.mkdtemp", return_value=str(tmp_path)):
+            from src.transcriber import download_audio
+            path, metadata = download_audio("https://www.youtube.com/watch?v=abc123")
+
+        assert path.suffix == ".m4a"
+        # The stale .webm is gone, and it was really there to begin with.
+        assert not (tmp_path / "download.webm").exists()
+
+    @patch("src.transcriber.yt_dlp.YoutubeDL")
+    def test_tempdir_removed_on_failure(self, mock_ydl_cls, tmp_path):
+        """download_audio owns the tempdir it creates, including on the failure path."""
+        import yt_dlp as yt_dlp_mod
+        workdir = tmp_path / "work"
+        workdir.mkdir()
+        mock_ydl = MagicMock()
+        mock_ydl.extract_info.side_effect = yt_dlp_mod.utils.DownloadError("nope")
+        mock_ydl_cls.return_value.__enter__.return_value = mock_ydl
+
+        with patch("src.transcriber.tempfile.mkdtemp", return_value=str(workdir)):
+            from src.transcriber import download_audio
+            with pytest.raises(FetchError):
+                download_audio("https://www.youtube.com/watch?v=blocked")
+
+        assert not workdir.exists()
 
 
 class TestTranscribeAudio:

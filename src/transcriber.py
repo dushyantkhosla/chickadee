@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import logging
 import mimetypes
+import shutil
 import subprocess
 import tempfile
 import time
@@ -25,22 +26,56 @@ logger = logging.getLogger(__name__)
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
+# Audio containers to look for, best first.
+_AUDIO_GLOBS = ("*.m4a", "*.mp3", "*.wav", "*.webm", "*.opus")
 
-def download_audio(url: str) -> tuple[Path, YouTubeMetadata]:
-    """Download best audio from YouTube via yt-dlp.
+# YouTube player clients to try, in order.
+#
+# yt-dlp commits to a single format during extraction and never re-negotiates, so a
+# client whose media URLs get rejected at download time (HTTP 403) or which YouTube
+# has forced onto SABR-only streaming is fatal for that whole attempt. Pinning a list
+# of clients in one call is therefore NOT a fallback — the first client's failure ends
+# the download. The only real recovery is to re-extract with a different client, which
+# is what download_audio does by looping over these.
+#
+# `default` is deliberately excluded: yt-dlp's own default list rotates into clients
+# that break. yt-dlp 2026.03.17 defaulted to ('android_vr', 'web_safari') — android_vr
+# now yields 403-ing URLs (no GVS PO token available) and web_safari is SABR-only.
+# The clients below serve plain HTTPS media URLs and need no PO token.
+#
+# `mweb` was dropped: it was the least reliable of the three, returning 403 on some
+# runs and succeeding on others. `android` and `web_embedded` downloaded cleanly on
+# every attempt.
+_PLAYER_CLIENTS = ("android", "web_embedded")
 
-    Returns (audio_path, metadata). Caller is responsible for cleanup.
-    Raises FetchError on download failure.
-    """
-    tempdir = Path(tempfile.mkdtemp(prefix="yt_audio_"))
+
+def _find_audio(tempdir: Path) -> Path | None:
+    """Return the downloaded audio file in *tempdir*, best container first."""
+    for pattern in _AUDIO_GLOBS:
+        candidates = list(tempdir.glob(pattern))
+        if candidates:
+            return candidates[0]
+    return None
+
+
+def _download_audio(url: str, tempdir: Path) -> tuple[Path, YouTubeMetadata]:
+    """Download best audio into *tempdir*. Caller owns *tempdir*'s lifetime."""
     outtmpl = str(tempdir / "download.%(ext)s")
 
     # Cookie strategy: prefer file (works in Docker), fallback to browser (local dev)
+    # yt-dlp writes its cookiejar back to cookiefile on exit, so we must give it
+    # a writable copy — the Docker mount of cookies.txt is read-only.
     cookie_file = Path("/app/cookies.txt")  # Docker path
     if not cookie_file.exists():
         cookie_file = Path(__file__).parent.parent / "cookies.txt"  # Local dev path
 
-    ydl_opts = {
+    cookiefile_arg: str | None = None
+    if cookie_file.exists():
+        writable_cookie = tempdir / "cookies.txt"
+        writable_cookie.write_bytes(cookie_file.read_bytes())
+        cookiefile_arg = str(writable_cookie)
+
+    base_opts = {
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
         "retries": 10,
@@ -48,7 +83,7 @@ def download_audio(url: str) -> tuple[Path, YouTubeMetadata]:
         "socket_timeout": 30,
         "noplaylist": True,
         "quiet": True,
-        **({"cookiefile": str(cookie_file)} if cookie_file.exists() else {"cookiesfrombrowser": ("brave",)}),
+        **({"cookiefile": cookiefile_arg} if cookiefile_arg else {"cookiesfrombrowser": ("brave",)}),
         "js_runtimes": {"node": {}},
         "remote_components": ["ejs:github"],
         "postprocessors": [
@@ -57,24 +92,40 @@ def download_audio(url: str) -> tuple[Path, YouTubeMetadata]:
         ],
     }
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-    except yt_dlp.utils.DownloadError as exc:
-        raise FetchError(f"yt-dlp failed: {exc}") from exc
+    info = None
+    failures: list[str] = []
+    for client in _PLAYER_CLIENTS:
+        ydl_opts = {
+            **base_opts,
+            "extractor_args": {"youtube": {"player_client": [client]}},
+        }
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            break
+        except yt_dlp.utils.DownloadError as exc:
+            failures.append(f"{client}: {exc}")
+            # Drop anything the failed attempt left behind, so a later attempt
+            # can't mistake a truncated file for a complete download.
+            for pattern in _AUDIO_GLOBS:
+                for stale in tempdir.glob(pattern):
+                    stale.unlink(missing_ok=True)
+            logger.warning(
+                "yt-dlp failed with player_client=%s (%s); trying next client",
+                client,
+                exc,
+            )
 
-    # Find the resulting audio file
-    candidates = (
-        list(tempdir.glob("*.m4a"))
-        or list(tempdir.glob("*.mp3"))
-        or list(tempdir.glob("*.wav"))
-        or list(tempdir.glob("*.webm"))
-        or list(tempdir.glob("*.opus"))
-    )
-    if not candidates:
+    if info is None:
+        raise FetchError(
+            f"yt-dlp failed for all player clients ({', '.join(_PLAYER_CLIENTS)}): "
+            + " | ".join(failures)
+        )
+
+    audio_path = _find_audio(tempdir)
+    if audio_path is None:
         raise FetchError(f"yt-dlp did not produce an audio file in {tempdir}")
 
-    audio_path = candidates[0]
     title = info.get("title", audio_path.stem) if info else audio_path.stem
     channel = info.get("channel", "") if info else ""
 
@@ -90,6 +141,22 @@ def download_audio(url: str) -> tuple[Path, YouTubeMetadata]:
 
     logger.info("Downloaded audio: %s (%s)", title, audio_path.name)
     return audio_path, metadata
+
+
+def download_audio(url: str) -> tuple[Path, YouTubeMetadata]:
+    """Download best audio from YouTube via yt-dlp.
+
+    Returns (audio_path, metadata). Caller is responsible for cleanup.
+    Raises FetchError on download failure.
+    """
+    tempdir = Path(tempfile.mkdtemp(prefix="yt_audio_"))
+    try:
+        return _download_audio(url, tempdir)
+    except Exception:
+        # fetch_youtube_transcript only cleans up once download_audio has returned,
+        # so failures would otherwise leak the tempdir (and its cookie copy).
+        shutil.rmtree(tempdir, ignore_errors=True)
+        raise
 
 
 def _compress_audio(path: Path) -> Path:
@@ -179,12 +246,15 @@ def transcribe_audio(audio_path: Path) -> str:
         logger.info("Audio is large (%d bytes), compressing for API upload...", raw_size)
         audio_path = _compress_audio(audio_path)
 
-    data_uri = _audio_to_data_uri(audio_path)
+    raw_bytes = audio_path.read_bytes()
+    ext = audio_path.suffix.lower().lstrip(".")
+    fmt = {"m4a": "mp4", "mp3": "mp3", "wav": "wav", "webm": "webm", "ogg": "ogg", "opus": "ogg"}.get(ext, "mp3")
+    audio_b64 = base64.b64encode(raw_bytes).decode()
     messages = [
         {
             "role": "user",
             "content": [
-                {"type": "audio_url", "audio_url": {"url": data_uri}},
+                {"type": "input_audio", "input_audio": {"data": audio_b64, "format": fmt}},
                 {
                     "type": "text",
                     "text": "Transcribe this audio. Output only the transcription, no commentary.",
@@ -215,5 +285,4 @@ def fetch_youtube_transcript(url: str) -> tuple[str, YouTubeMetadata]:
         return transcript, metadata
     finally:
         if tempdir and tempdir.exists():
-            import shutil
             shutil.rmtree(tempdir, ignore_errors=True)
