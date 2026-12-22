@@ -1,6 +1,6 @@
 """PydanticAI agents for classification and summarisation.
 
-All LLM calls go through the provider chain (LM Studio → Vercel → free pool).
+All LLM calls go through FreeLLM (single OpenAI-compatible gateway).
 """
 
 import logging
@@ -65,7 +65,7 @@ async def classify(text: str) -> ContentType:
         max_retries=3,
     )
     if result is None:
-        logger.warning("Classification failed — all providers exhausted, defaulting to article")
+        logger.warning("Classification failed — FreeLLM call failed, defaulting to article")
         return ContentType.article
     return result
 
@@ -173,7 +173,7 @@ async def summarise(
     url: str,
     deps: TalkMetadata | None = None,
 ) -> AnyNote:
-    """Summarise content into a typed *Note using the provider chain.
+    """Summarise content into a typed *Note using FreeLLM.
 
     For talk notes with deps, attach _inject_talk_metadata to the Agent
     via the setup callback so TalkMetadata flows through the system channel
@@ -199,5 +199,5 @@ async def summarise(
         max_retries=3,
     )
     if result is None:
-        raise RuntimeError(f"Summarisation failed — all providers exhausted for {url}")
+        raise RuntimeError(f"Summarisation failed — FreeLLM call failed for {url}")
     return result

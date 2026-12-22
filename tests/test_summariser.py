@@ -172,7 +172,7 @@ async def test_summarise_prompt_includes_url_and_type():
 async def test_summarise_raises_when_chain_exhausted():
     with patch("src.agent.call_with_fallback", new_callable=AsyncMock) as mock_call:
         mock_call.return_value = None
-        with pytest.raises(RuntimeError, match="all providers exhausted"):
+        with pytest.raises(RuntimeError, match="FreeLLM call failed"):
             await summarise("text", ContentType.article, [], "https://example.com")
 
 

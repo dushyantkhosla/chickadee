@@ -27,53 +27,32 @@ def test_config_loads_from_dotenv():
         os.unlink(path)
 
 
-def test_lm_studio_defaults():
-    """When no .env is present, LM Studio settings have sensible defaults."""
+def test_freellm_defaults():
+    """When no .env is present, FreeLLM settings have sensible defaults."""
     with patch.dict(os.environ, {}, clear=True):
         s = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert s.LM_STUDIO_BASE_URL == "http://localhost:1234/v1"
-    assert s.LM_STUDIO_MODEL == "gemma-4-e4b-it"
+    assert s.FREELLM_BASE_URL == "http://192.168.1.42:3001/v1"
+    assert s.FREELLM_MODEL == "auto"
+    assert s.FREELLM_FALLBACK_MODELS == ""
 
 
-def test_lm_studio_from_env():
-    """LM Studio settings are overridable via environment / .env."""
+def test_freellm_from_env():
+    """FreeLLM settings are overridable via environment / .env."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".env", delete=False) as f:
-        f.write("LM_STUDIO_BASE_URL=http://192.168.1.50:1234/v1\n")
-        f.write("LM_STUDIO_MODEL=qwen2.5-7b\n")
+        f.write("FREELLM_BASE_URL=http://192.168.1.99:3001/v1\n")
+        f.write("FREELLM_MODEL=fusion\n")
         f.flush()
         path = f.name
     try:
         with patch.dict(os.environ, {}, clear=True):
             s = Settings(_env_file=path)  # type: ignore[call-arg]
-        assert s.LM_STUDIO_BASE_URL == "http://192.168.1.50:1234/v1"
-        assert s.LM_STUDIO_MODEL == "qwen2.5-7b"
+        assert s.FREELLM_BASE_URL == "http://192.168.1.99:3001/v1"
+        assert s.FREELLM_MODEL == "fusion"
     finally:
         Path(path).unlink()
-
-
-def test_default_lm_studio_model():
-    with patch.dict(os.environ, {}, clear=True):
-        s = Settings(_env_file=None)
-        assert s.LM_STUDIO_MODEL == "gemma-4-e4b-it"
-
-
-def test_paid_fallback_default():
-    """Final-fallback model list is set to a non-empty default."""
-    with patch.dict(os.environ, {}, clear=True):
-        s = Settings(_env_file=None)
-    assert "deepseek/deepseek-v3.2" in s.OPENROUTER_PAID_MODELS
 
 
 def test_no_anthropic_key():
     with patch.dict(os.environ, {}, clear=True):
         s = Settings(_env_file=None)
         assert not hasattr(s, "ANTHROPIC_API_KEY") or s.ANTHROPIC_API_KEY == ""
-
-
-def test_free_pool_defaults():
-    with patch.dict(os.environ, {}, clear=True):
-        s = Settings(_env_file=None)
-        assert "gemma4:31b" in s.OLLAMA_MODELS
-        assert "mistral-small-latest" in s.MISTRAL_MODELS
-        assert "gemini-2.5-flash" in s.GOOGLE_MODELS
-        assert "google/gemma-4-26b-a4b-it:free" in s.OPENROUTER_FREE_MODELS

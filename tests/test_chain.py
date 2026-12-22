@@ -1,65 +1,43 @@
-import pytest
-from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 from pydantic import BaseModel
 
-from src.chain import call_with_fallback, resolve_models
-from src.providers import build_models
 from src.agent import TalkMetadata
-from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.providers.openai import OpenAIProvider
+from src.chain import call_with_fallback, get_model, resolve_models
 
 
 class DummyOutput(BaseModel):
     value: str
 
 
-class TestResolveModels:
-    def test_includes_lm_studio_when_reachable(self):
-        sentinel = OpenAIChatModel("gemma-4-e4b-it", provider=OpenAIProvider(base_url="http://test", api_key="x"))
-        with patch("src.chain._lm_studio_reachable", return_value=True), \
-             patch("src.chain._build_lm_studio_model", return_value=sentinel), \
-             patch("src.chain.build_models", return_value=[]):
+class TestGetModel:
+    def test_returns_single_freellm_model(self):
+        model = get_model()
+        assert model.model_name is not None
+
+    def test_resolve_models_returns_one_element_list(self):
+        models = resolve_models()
+        assert len(models) == 1
+
+    def test_resolve_models_includes_fallbacks_in_order(self):
+        from types import SimpleNamespace
+
+        stub = SimpleNamespace(
+            FREELLM_BASE_URL="http://x:3001/v1",
+            FREELLM_API_KEY="k",
+            FREELLM_MODEL="primary",
+            FREELLM_FALLBACK_MODELS="second, third,primary",
+        )
+        with patch("src.chain.settings", stub):
             models = resolve_models()
-            assert models[0] is sentinel
-
-    def test_skips_lm_studio_when_unreachable(self):
-        with patch("src.chain._lm_studio_reachable", return_value=False), \
-             patch("src.chain.build_models", return_value=[]):
-            models = resolve_models()
-            assert all(not isinstance(m, OpenAIChatModel) or m.model_name != "gemma-4-e4b-it" for m in models)
-
-    def test_appends_cloud_providers_in_order(self):
-        with patch("src.chain._lm_studio_reachable", return_value=False), \
-             patch("src.chain.build_models") as mock_build:
-            mock_build.side_effect = lambda cfg, **kw: [f"model-from-{cfg.name}"]
-            models = resolve_models()
-            # Current chain: free pool (google, mistral, ollama, openrouter free) then openrouter paid
-            called_names = [c.args[0].name for c in mock_build.call_args_list]
-            assert "google" in called_names
-            assert "mistral" in called_names
-            assert "ollama" in called_names
-            assert "openrouter" in called_names
-
-
-class _MockModel:
-    """Minimal stand-in for a PydanticAI Model, accepted by FallbackModel."""
-    def __init__(self, model_name: str = "test-model"):
-        self.model_name = model_name
-
-    def __eq__(self, other):
-        return isinstance(other, _MockModel) and other.model_name == self.model_name
-
-    def __hash__(self):
-        return hash(self.model_name)
+        assert [m.model_name for m in models] == ["primary", "second", "third"]
 
 
 class TestCallWithFallback:
     @pytest.mark.asyncio
-    async def test_returns_first_success(self):
-        with patch("src.chain.resolve_models", return_value=[_MockModel()]), \
-             patch("src.chain.FallbackModel") as MockFallback, \
-             patch("src.chain.Agent") as MockAgent:
+    async def test_returns_success(self):
+        with patch("src.chain.Agent") as MockAgent:
             mock_result = MagicMock()
             mock_result.output = DummyOutput(value="ok")
             MockAgent.return_value.run = AsyncMock(return_value=mock_result)
@@ -71,10 +49,8 @@ class TestCallWithFallback:
             assert result == DummyOutput(value="ok")
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_all_fail(self):
-        with patch("src.chain.resolve_models", return_value=[_MockModel()]), \
-             patch("src.chain.FallbackModel"), \
-             patch("src.chain.Agent") as MockAgent:
+    async def test_returns_none_on_failure(self):
+        with patch("src.chain.Agent") as MockAgent:
             MockAgent.return_value.run = AsyncMock(side_effect=Exception("fail"))
             result = await call_with_fallback(
                 system_prompt="test",
@@ -84,14 +60,49 @@ class TestCallWithFallback:
             assert result is None
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_no_providers(self):
-        with patch("src.chain.resolve_models", return_value=[]):
+    async def test_tries_fallback_model_after_primary_failure(self):
+        from types import SimpleNamespace
+
+        stub = SimpleNamespace(
+            FREELLM_BASE_URL="http://x:3001/v1",
+            FREELLM_API_KEY="k",
+            FREELLM_MODEL="primary",
+            FREELLM_FALLBACK_MODELS="second",
+        )
+        with patch("src.chain.settings", stub), patch("src.chain.Agent") as MockAgent:
+            MockAgent.return_value.run = AsyncMock(
+                side_effect=[
+                    Exception("primary down"),
+                    MagicMock(output=DummyOutput(value="ok")),
+                ]
+            )
+            result = await call_with_fallback(
+                system_prompt="test",
+                user_prompt="test",
+                output_type=DummyOutput,
+            )
+            assert result == DummyOutput(value="ok")
+            assert MockAgent.return_value.run.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_returns_none_when_all_models_fail(self):
+        from types import SimpleNamespace
+
+        stub = SimpleNamespace(
+            FREELLM_BASE_URL="http://x:3001/v1",
+            FREELLM_API_KEY="k",
+            FREELLM_MODEL="primary",
+            FREELLM_FALLBACK_MODELS="second",
+        )
+        with patch("src.chain.settings", stub), patch("src.chain.Agent") as MockAgent:
+            MockAgent.return_value.run = AsyncMock(side_effect=Exception("all down"))
             result = await call_with_fallback(
                 system_prompt="test",
                 user_prompt="test",
                 output_type=DummyOutput,
             )
             assert result is None
+            assert MockAgent.return_value.run.await_count == 2
 
     @pytest.mark.asyncio
     async def test_raises_when_deps_set_without_deps_type(self):
@@ -112,9 +123,7 @@ class TestCallWithFallback:
         deps = TalkMetadata(
             title="T", speaker="S", categories=[], upload_date=None
         )
-        with patch("src.chain.resolve_models", return_value=[_MockModel()]), \
-             patch("src.chain.FallbackModel"), \
-             patch("src.chain.Agent") as MockAgent:
+        with patch("src.chain.Agent") as MockAgent:
             MockAgent.return_value.run = AsyncMock(
                 return_value=MagicMock(output=DummyOutput(value="ok"))
             )
@@ -126,9 +135,7 @@ class TestCallWithFallback:
 
     @pytest.mark.asyncio
     async def test_no_deps_kwarg_when_deps_is_none(self):
-        with patch("src.chain.resolve_models", return_value=[_MockModel()]), \
-             patch("src.chain.FallbackModel"), \
-             patch("src.chain.Agent") as MockAgent:
+        with patch("src.chain.Agent") as MockAgent:
             MockAgent.return_value.run = AsyncMock(
                 return_value=MagicMock(output=DummyOutput(value="ok"))
             )
@@ -142,9 +149,7 @@ class TestCallWithFallback:
         def my_setup(agent):
             setup_called.append(agent)
 
-        with patch("src.chain.resolve_models", return_value=[_MockModel()]), \
-             patch("src.chain.FallbackModel"), \
-             patch("src.chain.Agent") as MockAgent:
+        with patch("src.chain.Agent") as MockAgent:
             MockAgent.return_value.run = AsyncMock(
                 return_value=MagicMock(output=DummyOutput(value="ok"))
             )
@@ -152,9 +157,10 @@ class TestCallWithFallback:
             assert setup_called == [MockAgent.return_value]
 
 
-from pydantic_ai.models.fallback import FallbackModel
-from pydantic_ai.models.function import FunctionModel
+from datetime import date
+
 from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
 
 
 class TestSetupCallbackAttachesInstructions:

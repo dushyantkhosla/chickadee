@@ -14,31 +14,17 @@ class Settings(BaseSettings):
     TELEGRAM_WEBHOOK_SECRET: str = ""
     CHICKADEE_ALLOWED_CHAT_IDS: str = "*"
 
-    # ── LM Studio (laptop, primary when available) ───────────────────────
-    LM_STUDIO_BASE_URL: str = "http://localhost:1234/v1"
-    LM_STUDIO_MODEL: str = "gemma-4-e4b-it"
-    LM_STUDIO_API_KEY: str = ""
-
-    # ── Free pool providers ──────────────────────────────────────────────
-    # Model lists are the source of truth in docker-compose.yml. These
-    # defaults are used when running outside the container (local dev, probe).
-    OLLAMA_API_KEY: str = ""
-    OLLAMA_MODELS: str = "gemma4:31b"
-
-    MISTRAL_API_KEY: str = ""
-    MISTRAL_MODELS: str = "mistral-small-latest"
-
-    GOOGLE_API_KEY: str = ""
-    GOOGLE_MODELS: str = "gemini-2.5-flash"
-
-    OPENROUTER_API_KEY: str = ""
-    OPENROUTER_FREE_MODELS: str = "google/gemma-4-26b-a4b-it:free,google/gemma-4-31b-it:free"
-
-    # ── OpenRouter paid (final fallback) ────────────────────────────────
-    OPENROUTER_PAID_MODELS: str = "openai/gpt-5-nano,deepseek/deepseek-v3.2,openai/gpt-4o-mini"
+    # ── FreeLLM (single OpenAI-compatible gateway, handles pooling) ───
+    FREELLM_BASE_URL: str = "http://192.168.1.42:3001/v1"
+    FREELLM_API_KEY: str = ""
+    FREELLM_MODEL: str = "auto"
+    # Comma-separated fallback models, tried in order after FREELLM_MODEL.
+    FREELLM_FALLBACK_MODELS: str = ""
 
     # ── Transcription (YouTube audio → text via OpenRouter) ─────────────
+    OPENROUTER_API_KEY: str = ""
     TRANSCRIPTION_MODEL: str = "xiaomi/mimo-v2.5"
+    TRANSCRIPTION_FALLBACK_MODEL: str = "xiaomi/mimo-v2.6-flash"
 
     # ── Vault ────────────────────────────────────────────────────────────
     # VAULT_PATH is the in-container path the renderer writes to. The compose
