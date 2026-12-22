@@ -41,6 +41,7 @@ def make_ytdl():
             target = Path(dest) / name
             if partial:
                 target.write_bytes(b"fake audio")
+                target.with_name(target.name + ".part").write_bytes(b"partial")
             if exc is not None:
                 raise exc
             target.write_bytes(b"fake audio")
@@ -121,6 +122,31 @@ class TestDownloadAudio:
         assert used == [[client] for client in _PLAYER_CLIENTS[:2]]
 
     @patch("src.transcriber.yt_dlp.YoutubeDL")
+    def test_falls_back_to_default_client(self, mock_ydl_cls, make_ytdl, tmp_path):
+        """SABR-only responses from the pinned clients must be recovered by `default`."""
+        exc = make_ytdl.DownloadError(
+            "[youtube] abc123: Requested format is not available. "
+            "Use --list-formats for a list of available formats"
+        )
+        mock_ydl_cls.side_effect = [
+            make_ytdl(tmp_path, exc=exc),
+            make_ytdl(tmp_path, exc=exc),
+            make_ytdl(tmp_path, info={"title": "Test Video", "channel": "TestChannel"}),
+        ]
+
+        with patch("src.transcriber.tempfile.mkdtemp", return_value=str(tmp_path)):
+            from src.transcriber import download_audio
+            path, metadata = download_audio("https://www.youtube.com/watch?v=abc123")
+
+        assert path.suffix == ".m4a"
+        assert metadata.title == "Test Video"
+
+        # Exact order: the pinned clients first, yt-dlp's maintained set last.
+        used = [c.args[0]["extractor_args"]["youtube"]["player_client"]
+                for c in mock_ydl_cls.call_args_list]
+        assert used == [["android"], ["web_embedded"], ["default"]]
+
+    @patch("src.transcriber.yt_dlp.YoutubeDL")
     def test_partial_download_discarded_before_retry(self, mock_ydl_cls, make_ytdl, tmp_path):
         """A truncated file from a failed attempt must not be picked up by a later one."""
         mock_ydl_cls.side_effect = [
@@ -134,8 +160,10 @@ class TestDownloadAudio:
             path, metadata = download_audio("https://www.youtube.com/watch?v=abc123")
 
         assert path.suffix == ".m4a"
-        # The stale .webm is gone, and it was really there to begin with.
+        # The stale .webm and its .part file are gone, and they were really
+        # there to begin with.
         assert not (tmp_path / "download.webm").exists()
+        assert not (tmp_path / "download.webm.part").exists()
 
     @patch("src.transcriber.yt_dlp.YoutubeDL")
     def test_tempdir_removed_on_failure(self, mock_ydl_cls, tmp_path):

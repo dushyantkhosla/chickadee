@@ -38,15 +38,18 @@ _AUDIO_GLOBS = ("*.m4a", "*.mp3", "*.wav", "*.webm", "*.opus")
 # the download. The only real recovery is to re-extract with a different client, which
 # is what download_audio does by looping over these.
 #
-# `default` is deliberately excluded: yt-dlp's own default list rotates into clients
-# that break. yt-dlp 2026.03.17 defaulted to ('android_vr', 'web_safari') — android_vr
-# now yields 403-ing URLs (no GVS PO token available) and web_safari is SABR-only.
-# The clients below serve plain HTTPS media URLs and need no PO token.
+# `android` and `web_embedded` come first: they recovered earlier 403s (see the
+# commit that introduced this loop). They are not guaranteed to serve media
+# formats, though — YouTube sometimes answers them SABR-only, leaving nothing but
+# storyboard images, and no format selector can find audio in that.
+#
+# `default` is yt-dlp's maintained client set, tried last so it only runs when both
+# pinned clients fail. Its members vary by yt-dlp version, login state and JS
+# runtime support, so don't assume specific clients.
 #
 # `mweb` was dropped: it was the least reliable of the three, returning 403 on some
-# runs and succeeding on others. `android` and `web_embedded` downloaded cleanly on
-# every attempt.
-_PLAYER_CLIENTS = ("android", "web_embedded")
+# runs and succeeding on others.
+_PLAYER_CLIENTS = ("android", "web_embedded", "default")
 
 
 def _find_audio(tempdir: Path) -> Path | None:
@@ -105,13 +108,13 @@ def _download_audio(url: str, tempdir: Path) -> tuple[Path, YouTubeMetadata]:
             break
         except yt_dlp.utils.DownloadError as exc:
             failures.append(f"{client}: {exc}")
-            # Drop anything the failed attempt left behind, so a later attempt
-            # can't mistake a truncated file for a complete download.
-            for pattern in _AUDIO_GLOBS:
-                for stale in tempdir.glob(pattern):
-                    stale.unlink(missing_ok=True)
+            # Drop everything the failed attempt left behind (final files,
+            # .part files, fragment state): a later attempt must not resume
+            # bytes from a different format under the shared output name.
+            for stale in tempdir.glob("download.*"):
+                stale.unlink(missing_ok=True)
             logger.warning(
-                "yt-dlp failed with player_client=%s (%s); trying next client",
+                "yt-dlp failed with player_client=%s (%s)",
                 client,
                 exc,
             )
@@ -188,42 +191,51 @@ def _audio_to_data_uri(path: Path) -> str:
 
 
 def _openrouter_chat(messages: list, max_tokens: int = 10000, temperature: float = 0) -> str:
-    """Call OpenRouter API with retry logic."""
+    """Call OpenRouter API with retry logic and model fallback."""
     api_key = settings.OPENROUTER_API_KEY
     if not api_key:
         raise FetchError("OPENROUTER_API_KEY is not set")
 
+    models = list(dict.fromkeys(
+        m for m in (settings.TRANSCRIPTION_MODEL, settings.TRANSCRIPTION_FALLBACK_MODEL) if m
+    ))
     last_err = None
-    for attempt in range(1, 6):
-        resp = requests.post(
-            OPENROUTER_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
-            json={
-                "model": settings.TRANSCRIPTION_MODEL,
-                "messages": messages,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-            },
-            timeout=300,
-        )
-        data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
-        if resp.ok and "choices" in data and data["choices"]:
-            break
-        err_msg = (
-            data.get("error", {}).get("message", resp.text[:300])
-            if isinstance(data.get("error"), dict)
-            else str(data.get("error", resp.text[:300]))
-        )
-        last_err = f"HTTP {resp.status_code}: {err_msg}"
-        logger.warning("OpenRouter attempt %d/5 failed: %s", attempt, last_err)
-        if attempt < 5:
-            wait = 10 * attempt
-            time.sleep(wait)
+    for model in models:
+        for attempt in range(1, 6):
+            resp = requests.post(
+                OPENROUTER_URL,
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": model,
+                    "messages": messages,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "provider": {"sort": "price"},
+                },
+                timeout=300,
+            )
+            data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+            if resp.ok and "choices" in data and data["choices"]:
+                break
+            err_msg = (
+                data.get("error", {}).get("message", resp.text[:300])
+                if isinstance(data.get("error"), dict)
+                else str(data.get("error", resp.text[:300]))
+            )
+            last_err = f"HTTP {resp.status_code}: {err_msg}"
+            logger.warning("OpenRouter %s attempt %d/5 failed: %s", model, attempt, last_err)
+            if attempt < 5:
+                wait = 10 * attempt
+                time.sleep(wait)
+        else:
+            logger.warning("OpenRouter model %s exhausted, trying fallback", model)
+            continue
+        break
     else:
-        raise FetchError(f"OpenRouter transcription failed after 5 attempts: {last_err}")
+        raise FetchError(f"OpenRouter transcription failed for {models}: {last_err}")
 
     msg = data["choices"][0]["message"]
     content = msg.get("content") or msg.get("reasoning") or ""
